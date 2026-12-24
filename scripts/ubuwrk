@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# ubuwrk — Wake Ubuntu (proot-distro) and verify Antigravity CLI (agy) readiness.
+# Works identically from Termux (outside proot) or inside Ubuntu proot.
+#
+# Usage:
+#   ubuwrk                  # Interactive Ubuntu workspace shell (cd /root)
+#   ubuwrk --wake           # Non-interactive wake + wait until agy responds
+#   ubuwrk --status         # Print current readiness status (exit 0 if ready)
+#   ubuwrk --exec <cmd...>  # Wake Ubuntu and run <cmd...> safely (argv-safe)
+
+set -euo pipefail
+
+AGY_BIN="/root/.local/bin/agy"
+STATE_DIR_UBU="/root/.cache/ubuwrk"
+READY_FILE_UBU="${STATE_DIR_UBU}/ready.json"
+
+is_inside_ubuntu() {
+  [ -f /etc/debian_version ] && [ -x "${AGY_BIN}" ]
+}
+
+server_is_running() {
+  local st
+  st="$("${AGY_BIN}" server status 2>/dev/null || true)"
+  case "${st}" in
+    *"Status: running"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+probe_and_write_ready() {
+  local already_awake="${1:-false}"
+  local server_state="${2:-standalone}"
+  local ver ts
+  if ! ver="$("${AGY_BIN}" --version 2>/dev/null | head -n 1)"; then
+    return 1
+  fi
+  if [ -z "${ver}" ]; then
+    return 1
+  fi
+  mkdir -p "${STATE_DIR_UBU}"
+  chmod 700 "${STATE_DIR_UBU}"
+  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  printf '{"awake":true,"already_awake":%s,"server":"%s","agy":"%s","timestamp":"%s","workspace":"/root"}\n' \
+    "${already_awake}" "${server_state}" "$(printf '%s' "${ver}" | tr -d '"\\')" "${ts}" > "${READY_FILE_UBU}"
+  cat "${READY_FILE_UBU}"
+}
+
+run_in_ubuntu() {
+  if is_inside_ubuntu; then
+    export PATH="/root/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+    cd /root
+    "$@"
+  else
+    if ! command -v proot-distro >/dev/null 2>&1; then
+      echo "ubuwrk: proot-distro not found in PATH" >&2
+      exit 1
+    fi
+    proot-distro login ubuntu -- env PATH="/root/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+  fi
+}
+
+cmd="${1:-}"
+case "${cmd}" in
+  --wake)
+    if is_inside_ubuntu; then
+      if server_is_running; then
+        probe_and_write_ready true running
+        exit 0
+      fi
+      # Detach stdio so proot-distro login returns immediately after daemonizing agy server.
+      "${AGY_BIN}" server start </dev/null >/dev/null 2>&1 || true
+      for attempt in 1 2 3; do
+        if server_is_running; then
+          probe_and_write_ready false running
+          exit 0
+        fi
+        sleep 2
+      done
+      if probe_and_write_ready false standalone; then
+        exit 0
+      fi
+      echo "ubuwrk: failed to wake Ubuntu/agy after 3 attempts" >&2
+      exit 1
+    else
+      for attempt in 1 2 3; do
+        if out="$(proot-distro login ubuntu -- /usr/local/bin/ubuwrk --wake 2>/dev/null)"; then
+          printf '%s\n' "${out}"
+          exit 0
+        fi
+        sleep 2
+      done
+      echo "ubuwrk: failed to wake Ubuntu/agy after 3 attempts" >&2
+      exit 1
+    fi
+    ;;
+
+  --status)
+    if is_inside_ubuntu; then
+      if server_is_running; then
+        probe_and_write_ready true running
+        exit 0
+      fi
+      printf '{"awake":false,"server":"inactive","workspace":"/root"}\n'
+      exit 1
+    else
+      proot-distro login ubuntu -- /usr/local/bin/ubuwrk --status
+      exit $?
+    fi
+    ;;
+
+  --exec)
+    shift
+    if [ "$#" -eq 0 ]; then
+      echo "ubuwrk: --exec requires a command" >&2
+      exit 2
+    fi
+    run_in_ubuntu "$@"
+    ;;
+
+  "")
+    if is_inside_ubuntu; then
+      probe_and_write_ready >/dev/null 2>&1 || true
+      cd /root
+      exec bash -l
+    else
+      exec proot-distro login ubuntu -- bash -lc 'cd /root && /usr/local/bin/ubuwrk --wake >/dev/null 2>&1 || true; exec bash -l'
+    fi
+    ;;
+
+  -h|--help)
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+
+  *)
+    echo "ubuwrk: unknown option '${cmd}' (use --wake, --status, --exec, or --help)" >&2
+    exit 2
+    ;;
+esac
